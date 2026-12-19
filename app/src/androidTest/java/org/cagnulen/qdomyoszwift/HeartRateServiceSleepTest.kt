@@ -107,6 +107,62 @@ class HeartRateServiceSleepTest {
         }
     }
 
+    private fun service(): HeartRateService {
+        val field = HeartRateService::class.java.getDeclaredField("instance")
+        field.isAccessible = true
+        return field.get(null) as HeartRateService
+    }
+
+    private fun onMain(block: () -> Unit) =
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(block)
+
+    @Test
+    fun startQueuedBehindTheDestroy_isNotLost() {
+        start(HeartRateService.ACTION_START)
+        var taken = false
+        onMain {
+            context.stopService(Intent(context, HeartRateService::class.java))
+            // the main thread is busy here, so the system's destroy waits in its queue
+            Thread.sleep(1000)
+            // the service still looks alive: the command lands behind the destroy
+            taken = HeartRateService.command(HeartRateService.ACTION_START)
+        }
+        assertTrue("the command did not reach the closing service", taken)
+        Thread.sleep(1500)
+        assertTrue("start lost", waitFor { HeartRateService.isAwake && running() })
+    }
+
+    @Test
+    fun startFromAThreadThatStillHoldsTheClosedService_isNotLost() {
+        start(HeartRateService.ACTION_START)
+        // command() on the listener's thread: it has picked up the service ...
+        val held = service()
+        HeartRateService.command(HeartRateService.ACTION_SLEEP)
+        assertTrue(waitFor { !running() })
+        // the system drops its record first, onDestroy follows
+        Thread.sleep(1000)
+        // ... and delivers only after the service has closed
+        if (!held.queue(HeartRateService.ACTION_START))
+            context.startForegroundService(
+                Intent(context, HeartRateService::class.java).setAction(HeartRateService.ACTION_START)
+            )
+        Thread.sleep(1500)
+        assertTrue("start lost", waitFor { HeartRateService.isAwake && running() })
+    }
+
+    @Test
+    fun keepAliveQueuedBehindAStopOnTheWatch_doesNotReopenIt() {
+        start(HeartRateService.ACTION_START)
+        onMain {
+            HeartRateService.setStoppedByHand(context, true)
+            context.stopService(Intent(context, HeartRateService::class.java))
+            Thread.sleep(1000)
+            HeartRateService.command(HeartRateService.ACTION_WAKE)
+        }
+        Thread.sleep(2000)
+        assertFalse("STOP on the watch was undone", running())
+    }
+
     @Test
     fun asleepWithAnOlderPhoneApp_keepsTheService() {
         start(HeartRateService.ACTION_START)

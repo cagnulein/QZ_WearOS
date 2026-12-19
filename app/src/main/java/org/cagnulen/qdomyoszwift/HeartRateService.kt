@@ -89,12 +89,11 @@ class HeartRateService : Service(), SensorEventListener {
         private const val START_RESTART = "restart"
         private const val START_MANUAL = "manual"
 
-        /** Called from PhoneCommandListener. Returns false if the service is not running. */
+        /** Called from PhoneCommandListener. Returns false if the service is not running or closing. */
         @JvmStatic
         fun command(action: String): Boolean {
             val svc = instance ?: return false
-            svc.handler.post { svc.handle(action) }
-            return true
+            return svc.queue(action)
         }
 
         /** Starts the service for a message from the phone. Android may refuse it. */
@@ -140,7 +139,11 @@ class HeartRateService : Service(), SensorEventListener {
     @Volatile
     private var destroyed = false
     // asleep and waiting for the system to end the service; a new start revives it
+    @Volatile
     private var closing = false
+    // phone messages posted to the main thread and not handled yet. Also the lock that keeps
+    // queue() from accepting a message once the service is closing or destroyed
+    private val queued = java.util.ArrayDeque<String>()
     private var lastStartId = 0
     private var awakeUntil = 0L
     // null until the first capability check answers; true = a phone app that wakes the watch
@@ -164,6 +167,31 @@ class HeartRateService : Service(), SensorEventListener {
             }
             sendHeartRateToPhone(this@HeartRateService)
             handler.postDelayed(this, 1000) // Schedule next update in 1 second
+        }
+    }
+
+    /**
+     * Hands a phone message to the main thread. False once the service is closing or destroyed:
+     * the caller then starts it again. Called from the listener's thread.
+     */
+    internal fun queue(action: String): Boolean = synchronized(queued) {
+        if (closing || destroyed) return false
+        queued.add(action)
+        handler.post {
+            synchronized(queued) { queued.poll() }
+            handle(action)
+        }
+        true
+    }
+
+    /** What the phone still wants from messages the destroy overtook; null = nothing. */
+    private fun unhandledStart(): String? {
+        val left = synchronized(queued) { queued.toList().also { queued.clear() } }
+        val afterSleep = left.drop(left.lastIndexOf(ACTION_SLEEP) + 1)
+        return when {
+            ACTION_START in afterSleep -> ACTION_START
+            ACTION_WAKE in afterSleep && !stoppedByHand(this) -> ACTION_WAKE
+            else -> null
         }
     }
 
@@ -293,7 +321,7 @@ class HeartRateService : Service(), SensorEventListener {
             return
         }
         if (closing) return
-        closing = true
+        synchronized(queued) { closing = true }
         // messages from now on start the service again instead of reaching this one
         if (instance === this) instance = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -327,7 +355,7 @@ class HeartRateService : Service(), SensorEventListener {
     }
 
     override fun onDestroy() {
-        destroyed = true
+        synchronized(queued) { destroyed = true }
         super.onDestroy()
         if (instance === this) instance = null
         awake = false
@@ -343,6 +371,9 @@ class HeartRateService : Service(), SensorEventListener {
         }
 
         sensorManager?.unregisterListener(this)
+
+        // a start that was still queued behind this destroy would be lost: start again for it
+        unhandledStart()?.let { startFromPhone(applicationContext, it) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
