@@ -1,7 +1,5 @@
 package org.cagnulen.qdomyoszwift
 
-import android.content.Intent
-import android.os.Build
 import android.util.Log
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.WearableListenerService
@@ -29,17 +27,10 @@ class PhoneCommandListener : WearableListenerService() {
         if (HeartRateService.command(action)) return
         if (action == HeartRateService.ACTION_SLEEP) return
 
-        // Service not running (watch rebooted, or STOP pressed on the watch): try to start it.
-        // Android may refuse a foreground start from the background; then QZ has to be
-        // opened on the watch once.
-        try {
-            val intent = Intent(this, HeartRateService::class.java).setAction(action)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
-            else startService(intent)
-            Log.d(TAG, "started HeartRateService from phone wake")
-        } catch (e: Exception) {
-            Log.w(TAG, "could not start HeartRateService from the background", e)
-        }
+        // Service not running (asleep, watch rebooted, or STOP pressed on the watch): try to
+        // start it. Android may refuse a foreground start from the background; then QZ has to
+        // be opened on the watch once.
+        HeartRateService.startFromPhone(this, action)
     }
 
     companion object {

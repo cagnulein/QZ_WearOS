@@ -44,7 +44,8 @@ class HeartRateService : Service(), SensorEventListener {
         var heartrate: Int = 0
 
         // Awake = sensor on, wake lock held, heart rate sent every second.
-        // Asleep = none of that; the service only stays alive to hear the phone.
+        // Asleep = the service closes, so no notification or watch-face icon is left behind;
+        // PhoneCommandListener starts it again on the phone's next message.
         // ACTION_START: a workout started on the phone; ACTION_WAKE: keep-alive while it goes on
         const val ACTION_START = "org.cagnulen.qdomyoszwift.HR_START"
         const val ACTION_WAKE = "org.cagnulen.qdomyoszwift.HR_WAKE"
@@ -96,6 +97,19 @@ class HeartRateService : Service(), SensorEventListener {
             return true
         }
 
+        /** Starts the service for a message from the phone. Android may refuse it. */
+        @JvmStatic
+        fun startFromPhone(context: Context, action: String) {
+            try {
+                val intent = Intent(context, HeartRateService::class.java).setAction(action)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+                else context.startService(intent)
+                Log.d("HeartRateService", "started for $action")
+            } catch (e: Exception) {
+                Log.w("HeartRateService", "could not start from the background", e)
+            }
+        }
+
         @JvmStatic
         fun sendHeartRateToPhone(context: Context) {
             val dataClient: DataClient = Wearable.getDataClient(context)
@@ -125,6 +139,9 @@ class HeartRateService : Service(), SensorEventListener {
     // must not turn the sensor or the wake lock back on
     @Volatile
     private var destroyed = false
+    // asleep and waiting for the system to end the service; a new start revives it
+    private var closing = false
+    private var lastStartId = 0
     private var awakeUntil = 0L
     // null until the first capability check answers; true = a phone app that wakes the watch
     private var phoneDrives: Boolean? = null
@@ -154,6 +171,11 @@ class HeartRateService : Service(), SensorEventListener {
         if (destroyed) return
         // Recheck on the main thread: STOP may have happened after the listener queued this.
         if (action == ACTION_WAKE && stoppedByHand(this)) return
+        if (closing) {
+            // queued just before the service closed: it needs a foreground start again
+            if (action != ACTION_SLEEP) startFromPhone(this, action)
+            return
+        }
         if (action == ACTION_START) setStoppedByHand(this, false)
         // a message from the phone means its app speaks the protocol
         setPhoneDrives(true, "message from the phone")
@@ -170,9 +192,9 @@ class HeartRateService : Service(), SensorEventListener {
             ACTION_SLEEP -> goToSleep()
             ACTION_WAKE -> if (!stoppedByHand(this)) wakeUp(PHONE_WAKE_MS) else Unit
             ACTION_START -> wakeUp(PHONE_WAKE_MS)
-            // restarted by the system after a kill (null intent): asleep until the phone asks,
+            // restarted by the system after a kill (null intent): close until the phone asks,
             // or awake as before with an older phone app
-            START_RESTART -> if (drives) updateNotification() else wakeUpForever()
+            START_RESTART -> if (drives) goToSleep() else wakeUpForever()
             // opened by hand
             else -> if (drives) wakeUp(MANUAL_WAKE_MS) else wakeUpForever()
         }
@@ -248,7 +270,10 @@ class HeartRateService : Service(), SensorEventListener {
 
     private fun goToSleep() {
         awakeUntil = 0L
-        if (!awake) return
+        if (!awake) {
+            closeIfPhoneDrives()
+            return
+        }
         awake = false
         handler.removeCallbacks(sendHeartRateRunnable)
         sensorManager?.unregisterListener(this)
@@ -256,8 +281,24 @@ class HeartRateService : Service(), SensorEventListener {
         // tell the phone the reading is gone, so it does not keep a stale number
         sendHeartRateToPhone(this@HeartRateService)
         if (wakeLock.isHeld) wakeLock.release()
-        updateNotification()
         Log.d("HeartRateService", "Asleep")
+        closeIfPhoneDrives()
+    }
+
+    // Only a phone app that wakes the watch can bring the service back, so with an older one
+    // (or one not known yet) it stays.
+    private fun closeIfPhoneDrives() {
+        if (phoneDrives != true) {
+            updateNotification()
+            return
+        }
+        if (closing) return
+        closing = true
+        // messages from now on start the service again instead of reaching this one
+        if (instance === this) instance = null
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        // with the id, a start that is already on its way keeps the service alive
+        stopSelf(lastStartId)
     }
 
     private fun updateNotification() {
@@ -288,7 +329,7 @@ class HeartRateService : Service(), SensorEventListener {
     override fun onDestroy() {
         destroyed = true
         super.onDestroy()
-        instance = null
+        if (instance === this) instance = null
         awake = false
         Wearable.getCapabilityClient(this).removeListener(capabilityListener)
 
@@ -305,6 +346,9 @@ class HeartRateService : Service(), SensorEventListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        closing = false
+        instance = this
         startForegroundCompat()
 
         val reason = when {
